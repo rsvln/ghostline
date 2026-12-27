@@ -228,7 +228,7 @@ namespace ghostline
         }
 
         // (chat id, message id) of the sent message. target: what follows "capy:" in the queue.
-        private static async Task<(Guid chatId, long messageId)> CapySend(string target, string text, string key, Guid? attachmentId = null)
+        private static async Task<(Guid chatId, Guid messageId)> CapySend(string target, string text, string key, Guid? attachmentId = null)
         {
             var (token, to) = CapyRoute(target);
             var r = await CapyRequest(HttpMethod.Post, "/bot/send", new
@@ -239,10 +239,10 @@ namespace ghostline
                 clientMsgId = CapyMsgId(key)
             }, token: token);
             HealthStatus.MarkActivity("capy");
-            return ((Guid)r["chatId"], (long)r["messageId"]);
+            return ((Guid)r["chatId"], (Guid)r["messageId"]);
         }
 
-        private static async Task CapyEdit(Guid chatId, long messageId, string text)
+        private static async Task CapyEdit(Guid chatId, Guid messageId, string text)
         {
             await CapyRequest(HttpMethod.Patch, $"/chats/{chatId}/messages/{messageId}", new { text = CapyText(text) });
             HealthStatus.MarkActivity("capy");
@@ -311,8 +311,9 @@ namespace ghostline
                     attachment = await CapyRecording(call, wav);
             }
             var (chatId, messageId) = await CapySend(to, text, "call" + item.Id, attachment);
-            // The chat id goes where ntfy keeps its attachment URL: the edit needs both.
-            Store.MarkCallTgSent(item.Id, messageId, final: !item.WantTranscript || trFinished, ext: chatId.ToString());
+            // The chat id goes where ntfy keeps its attachment URL: the edit needs both. Capy answers with UUIDs,
+            // so both go into Ext as "chatId|messageId" and the numeric message id stays 0.
+            Store.MarkCallTgSent(item.Id, 0, final: !item.WantTranscript || trFinished, ext: chatId + "|" + messageId);
         }
 
         // A voice note (ogg/opus) with a waveform; MP3 or the WAV itself if ffmpeg fails.
@@ -382,13 +383,31 @@ namespace ghostline
                 await AttachTranscriptCapy(item, call);
                 return;
             }
-            if (!Guid.TryParse(item.Ext, out var chatId) || item.MessageId == 0)
+            if (!TryParseCapyMessageRef(item.Ext, item.MessageId, out var chatId, out var messageId))
             {
                 Store.MarkCallTgFinal(item.Id);
                 return;
             }
-            await CapyEdit(chatId, item.MessageId, CallHeader(call) + TranscriptPart(call));
+            await CapyEdit(chatId, messageId, CallHeader(call) + TranscriptPart(call));
             Store.MarkCallTgFinal(item.Id);
+        }
+
+        // What MarkCallTgSent stored for a Capy message: "chatId|messageId" (both UUIDs, Capy's own ids), or the
+        // legacy shape with the chat id alone and a numeric message id.
+        private static bool TryParseCapyMessageRef(string ext, long numericMessageId, out Guid chatId, out Guid messageId)
+        {
+            chatId = Guid.Empty;
+            messageId = Guid.Empty;
+            if (string.IsNullOrEmpty(ext))
+                return false;
+            string[] parts = ext.Split('|');
+            if (parts.Length == 2)
+                return Guid.TryParse(parts[0], out chatId) && Guid.TryParse(parts[1], out messageId) && messageId != Guid.Empty;
+            if (!Guid.TryParse(ext, out chatId) || numericMessageId == 0)
+                return false;
+            // A numeric id from an older Capy: kept as a UUID-shaped path segment so the edit is still sent.
+            messageId = new Guid(0, 0, 0, BitConverter.GetBytes(numericMessageId));
+            return true;
         }
 
         // ---- who the bot is; health ----
